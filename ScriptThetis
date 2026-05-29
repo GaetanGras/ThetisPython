@@ -1,0 +1,213 @@
+# import des librairies
+import pandas as pd
+import requests
+import datetime
+from calendar import monthrange
+
+# Trouver l'information dans le json
+import json
+from urllib.request import urlopen
+
+
+def sendteams(message):
+    urlbot = "WEBHOOK_TEAMS"
+    headers = {'Content-Type': 'application/json'}
+    message = '{"text":"' + message + '"}'
+    r = requests.post(urlbot, headers=headers, data=message)  # accepte un json =>
+            #  il est possible de refactorer pour un dictionnaire, mais mis ainsi pour la facilité d'utilisation et
+            #  d'export en R.
+    print("Teams: Message sended", r)
+
+
+def savedatas(df, df_inspectionStatutoryCertificates, df_inspectionShipAreas, df_deficiencies, df_inspectionOperationalControls, message):
+    sendteams(message)
+    df.to_csv("thetis.csv")
+    df_inspectionStatutoryCertificates.to_csv("StatutoryCertificates.csv")
+    df_inspectionShipAreas.to_csv("inspectionAreas.csv")
+    df_deficiencies.to_csv("deficiencies.csv")
+    df_inspectionOperationalControls.to_csv("operationalControls.csv")
+
+
+def transforme_date(date:list):
+    return datetime.date(date[0], date[1], date[2]) if date is not None else None
+
+
+def loadingdatas(annee, mois):
+    portStates = ""  # Belgique = "309"
+    daysInMonth = monthrange(annee, mois)[1]
+    limit = "50000"
+    url = f"https://portal.emsa.europa.eu/o/portlet-public/rest/inspection/getPublicInspections.json?shipImoNumber=&shipName=&flags=&shipTypes=&grossTonnageMin=&grossTonnageMax=&ageMin=&ageMax=&ismCompanyImoNumber=&ismCompanyName=&classificationSocieties=&recognizedOrganizations=&periodMin=01%2F{mois}%2F{annee}&periodMax={daysInMonth}%2F{mois}%2F{annee}&pscInspectionRegime=1&inspectionTypes=&portStates={portStates}&ports=&inspectionResults=&deficienciesNumberMin=&deficienciesNumberMax=&deficiencyAreas=&detentionDurationMin=&detentionDurationMax=&page=1&start=0&limit={limit}"
+
+    try:
+        json_format = urlopen(url)
+        portal = json.load(json_format)["results"]
+        print(annee, mois, daysInMonth, len(portal), type(portal))
+        return portal
+    except Exception as e:
+        sendteams(f"Projet thetis VM: portal[] {annee} {mois} {daysInMonth} len(portal) {len(portal)} \n Exception :{str(e)}")
+        print("Exception : ", e)
+        return []
+
+
+sendteams("Projet thetis lancé")
+
+load_portal: list = []
+for annee in range(2022, 2023):
+    nrb_mois = 13 if annee < 2022 else 7
+    for mois in range(1, nrb_mois):
+        load_portal += loadingdatas(annee, mois)
+
+sendteams(f"len(load_portal): {len(load_portal)}")
+print(len(load_portal))
+
+#### tentatives == 0
+value = {"id": []}
+df = pd.DataFrame(value)
+df_inspectionStatutoryCertificates = pd.DataFrame()
+df_inspectionShipAreas = pd.DataFrame()
+df_deficiencies = pd.DataFrame()
+df_inspectionOperationalControls = pd.DataFrame()
+
+#### tentatives > 0
+# df = pd.read_csv("thetis.csv", index_col=0)
+# df_inspectionStatutoryCertificates = pd.read_csv("StatutoryCertificates.csv", index_col=0)
+# df_inspectionShipAreas = pd.read_csv("inspectionAreas.csv", index_col=0)
+# df_deficiencies = pd.read_csv("deficiencies.csv", index_col=0)
+# df_inspectionOperationalControls = pd.read_csv("operationalControls.csv", index_col=0)
+
+sendteams("Projet thetis: scrapping de inspections lancé")
+
+print(df.id.shape)
+print(len(load_portal))
+sendteams(f"Projet thetis: df.id.shape: {df.id.shape[0]}, len(load_portal): {len(load_portal)}")
+counter = 0
+
+print(load_portal[0]['id'], load_portal[-1]['id'])
+def sortportal(portal):
+    return portal["id"]
+load_portal.sort(key=sortportal, reverse=True)
+
+print(load_portal[0]['id'], load_portal[-1]['id'])
+
+for i in load_portal:
+    counter += 1
+    id_pk = i["id"]
+    if id_pk not in list(df.id) and counter%300 == 0:
+        savedatas(df, df_inspectionStatutoryCertificates, df_inspectionShipAreas, df_deficiencies, df_inspectionOperationalControls,  f"Projet thetis: counter {counter}/{len(load_portal)}")
+    elif counter%1000 == 0:
+        sendteams(f"Counter: {counter}, deja dans la BD: continue")
+
+    if id_pk not in list(df.id):
+        url = f"https://portal.emsa.europa.eu/o/portlet-public/rest/inspection/getInspectionDetail.json?inspectionId={id_pk}"
+        # Récupérer et convertir les données de l’URL en chaîne ()
+        try:
+            response = requests.get(url, timeout=5)
+        except Exception as e:
+            sendteams(f"Projet thetis VM: Exception :{str(e)}")
+            print("Exception : ", e)
+            # response = 0
+
+        if response.status_code == 200:
+            print(df.shape, url)
+            text = response.text
+            inspection = json.loads(text)["results"]
+            inspection['inspectionType'] = inspection['inspectionType']['type']
+            inspection['port_country'] = inspection['port']['country']['description']
+            inspection['port'] = inspection['port']['name']
+            if inspection["inspectionShip"]["flag"] is not None:
+                inspection["flag"] = inspection["inspectionShip"]["flag"]
+                if inspection["flag"]["certifiers"] is not None:
+                    inspection["flag_nbr_certifiers"] = len(inspection["flag"]["certifiers"])
+                    del inspection["flag"]["certifiers"]
+
+                del inspection["flag"]["performanceType"]
+                del inspection["flag"]["icon"]
+                del inspection["flag"]["flagOrder"]
+                del inspection["inspectionShip"]["flag"]
+
+            if inspection["inspectionShipAreas"] is not None:
+                df_temps = pd.json_normalize(inspection["inspectionShipAreas"], sep="_")
+                df_temps["imoNumber"] = inspection["inspectionShip"]['imoNumber']
+                df_temps['fk_inspection'] = id_pk
+                df_inspectionShipAreas = pd.concat([df_inspectionShipAreas, df_temps])
+                inspection["inspectionShipAreas"] = len(inspection["inspectionShipAreas"])
+
+            if inspection["inspectionStatutoryCertificates"] is not None:
+                df_temps = pd.json_normalize(inspection["inspectionStatutoryCertificates"], sep="_")
+                df_temps["imoNumber"] = inspection["inspectionShip"]['imoNumber']
+                df_temps['fk_inspection'] = id_pk
+                df_inspectionStatutoryCertificates = pd.concat([df_inspectionStatutoryCertificates, df_temps])
+                inspection["inspectionStatutoryCertificates"] = len(inspection["inspectionStatutoryCertificates"])
+
+            if len(inspection["deficiencies"]) > 0:
+                deficiencies = inspection["deficiencies"]
+                df_temps = pd.json_normalize(deficiencies, sep="_")
+                df_temps["imoNumber"] = inspection["inspectionShip"]['imoNumber']
+                df_temps['fk_inspection'] = id_pk
+                df_deficiencies = pd.concat([df_deficiencies, df_temps])
+            else:
+                inspection['deficiencies'] = None
+            del inspection["deficiencies"]
+
+            if len(inspection["inspectionOperationalControls"]) > 0:
+                deficiencies = inspection["inspectionOperationalControls"]
+                df_temps = pd.json_normalize(deficiencies, sep="_")
+                df_temps["imoNumber"] = inspection["inspectionShip"]['imoNumber']
+                df_temps['fk_inspection'] = id_pk
+                df_inspectionOperationalControls = pd.concat([df_inspectionOperationalControls, df_temps])
+            else:
+                inspection['inspectionOperationalControls'] = None
+            del inspection["inspectionOperationalControls"]
+
+            if len(inspection["inspectionShipCharterers"]) > 0:
+                inspection['inspectionShipCharterers_city'] = inspection['inspectionShipCharterers'][-1]["city"]
+                inspection['inspectionShipCharterers_country'] = inspection['inspectionShipCharterers'][-1]['country'][
+                    'description']
+                inspection['inspectionShipCharterers'] = inspection['inspectionShipCharterers'][-1]['name']
+            else:
+                inspection['inspectionShipCharterers'] = None
+
+            if len(inspection["ismCompany"]) > 0:
+                inspection['ismCompany_city'] = inspection['ismCompany']['city'] if inspection['ismCompany'][
+                                                                                        'city'] is not None else None
+                inspection['ismCompany_country'] = inspection['ismCompany']['country']['description'] if \
+                inspection['ismCompany']['country'] is not None else None
+                inspection['ismCompany'] = inspection['ismCompany']['name'] if inspection['ismCompany'][
+                                                                                   'name'] is not None else None
+            else:
+                inspection['ismCompany'] = None
+
+            del inspection["inspectionRepairOrNextPort"]
+            del inspection["preventionOfOperation"]
+            del inspection["inspectionClassCertificates"]
+            del inspection["inspectionRoute"]
+
+            df = pd.concat([df, pd.json_normalize(inspection, sep="_")])
+
+        elif response.status_code == 404:
+            print('Page not Found: url: ', url)
+    else:
+        print('pass :', id_pk)
+
+sendteams("Loop Thetis terminée. Sauvegardes en cours.")
+
+df_inspectionStatutoryCertificates.drop(columns=['statutoryCertificate_regimes'])
+
+for col in df.columns:
+    if "Date" in col:
+        df[col] = df[col].map(transforme_date)
+for col in df_inspectionStatutoryCertificates.columns:
+    if "Date" in col:
+        df_inspectionStatutoryCertificates[col] = df_inspectionStatutoryCertificates[col].map(transforme_date)
+for col in df_inspectionShipAreas.columns:
+    if "Date" in col:
+        df_inspectionShipAreas[col] = df_inspectionShipAreas[col].map(transforme_date)
+for col in df_deficiencies.columns:
+    if "Date" in col:
+        df_deficiencies[col] = df_deficiencies[col].map(transforme_date)
+for col in df_inspectionOperationalControls.columns:
+    if "Date" in col:
+        df_inspectionOperationalControls[col] = df_inspectionOperationalControls[col].map(transforme_date)
+
+savedatas(df, df_inspectionStatutoryCertificates, df_inspectionShipAreas, df_deficiencies, df_inspectionOperationalControls, f"Projet thets: scapping terminé avec df shape: {str(df.shape)}")
+
